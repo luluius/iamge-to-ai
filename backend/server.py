@@ -2,7 +2,6 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
@@ -14,14 +13,45 @@ import jwt
 from passlib.context import CryptContext
 import base64
 from emergentintegrations.llm.openai.image_generation import OpenAIImageGeneration
+import asyncpg
+from databases import Database
+import sqlalchemy as sa
+from sqlalchemy.ext.declarative import declarative_base
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+# Database connection - PostgreSQL
+DATABASE_URL = os.environ.get('DATABASE_URL', 'postgresql://localhost/imagegendb')
+database = Database(DATABASE_URL)
+
+# SQLAlchemy setup
+Base = declarative_base()
+metadata = sa.MetaData()
+
+# Define tables
+users_table = sa.Table(
+    'users',
+    metadata,
+    sa.Column('id', sa.String, primary_key=True),
+    sa.Column('email', sa.String, unique=True, nullable=False),
+    sa.Column('hashed_password', sa.String, nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False)
+)
+
+image_generations_table = sa.Table(
+    'image_generations',
+    metadata,
+    sa.Column('id', sa.String, primary_key=True),
+    sa.Column('user_id', sa.String, nullable=False),
+    sa.Column('prompt', sa.Text, nullable=False),
+    sa.Column('image_base64', sa.Text, nullable=False),
+    sa.Column('model', sa.String, nullable=False),
+    sa.Column('size', sa.String, nullable=False),
+    sa.Column('style', sa.String, nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False)
+)
 
 # JWT and password settings
 SECRET_KEY = os.environ.get('JWT_SECRET', 'your-secret-key-change-in-production')
@@ -107,23 +137,30 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     except jwt.PyJWTError:
         raise credentials_exception
     
-    user = await db.users.find_one({"email": email})
+    query = users_table.select().where(users_table.c.email == email)
+    user = await database.fetch_one(query)
     if user is None:
         raise credentials_exception
-    return User(**user)
+    return User(**dict(user))
 
-def prepare_for_mongo(data):
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if isinstance(value, datetime):
-                data[key] = value.isoformat()
-    return data
+# Database startup
+@app.on_event("startup")
+async def startup():
+    await database.connect()
+    # Create tables if they don't exist
+    engine = sa.create_engine(DATABASE_URL)
+    metadata.create_all(engine)
+
+@app.on_event("shutdown")
+async def shutdown():
+    await database.disconnect()
 
 # Auth routes
 @api_router.post("/auth/register", response_model=Token)
 async def register(user: UserCreate):
     # Check if user already exists
-    existing_user = await db.users.find_one({"email": user.email})
+    query = users_table.select().where(users_table.c.email == user.email)
+    existing_user = await database.fetch_one(query)
     if existing_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -133,8 +170,14 @@ async def register(user: UserCreate):
     # Create new user
     hashed_password = get_password_hash(user.password)
     new_user = User(email=user.email, hashed_password=hashed_password)
-    user_dict = prepare_for_mongo(new_user.dict())
-    await db.users.insert_one(user_dict)
+    
+    query = users_table.insert().values(
+        id=new_user.id,
+        email=new_user.email,
+        hashed_password=new_user.hashed_password,
+        created_at=new_user.created_at
+    )
+    await database.execute(query)
     
     # Create access token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -145,8 +188,10 @@ async def register(user: UserCreate):
 
 @api_router.post("/auth/login", response_model=Token)
 async def login(user: UserLogin):
-    db_user = await db.users.find_one({"email": user.email})
-    if not db_user or not verify_password(user.password, db_user["hashed_password"]):
+    query = users_table.select().where(users_table.c.email == user.email)
+    db_user = await database.fetch_one(query)
+    
+    if not db_user or not verify_password(user.password, db_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -182,8 +227,19 @@ async def generate_image(request: ImageGenerationRequest, current_user: User = D
                 size=request.size,
                 style=request.style
             )
-            image_dict = prepare_for_mongo(image_record.dict())
-            await db.image_generations.insert_one(image_dict)
+            
+            query = image_generations_table.insert().values(
+                id=image_record.id,
+                user_id=image_record.user_id,
+                prompt=image_record.prompt,
+                image_base64=image_record.image_base64,
+                model=image_record.model,
+                size=image_record.size,
+                style=image_record.style,
+                created_at=image_record.created_at,
+                expires_at=image_record.expires_at
+            )
+            await database.execute(query)
             
             return {
                 "id": image_record.id,
@@ -202,20 +258,22 @@ async def get_my_images(current_user: User = Depends(get_current_user)):
     # Get images from last 24 hours
     cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
     
-    images = await db.image_generations.find({
-        "user_id": current_user.id,
-        "expires_at": {"$gt": cutoff_time.isoformat()}
-    }).sort([("created_at", -1)]).to_list(50)
+    query = image_generations_table.select().where(
+        (image_generations_table.c.user_id == current_user.id) &
+        (image_generations_table.c.expires_at > cutoff_time)
+    ).order_by(image_generations_table.c.created_at.desc()).limit(50)
+    
+    images = await database.fetch_all(query)
     
     return [
         {
-            "id": img["id"],
-            "prompt": img["prompt"],
-            "image_base64": img["image_base64"],
-            "created_at": img["created_at"],
-            "model": img.get("model", "gpt-image-1"),
-            "size": img.get("size", "1024x1024"),
-            "style": img.get("style", "natural")
+            "id": img.id,
+            "prompt": img.prompt,
+            "image_base64": img.image_base64,
+            "created_at": img.created_at,
+            "model": img.model,
+            "size": img.size,
+            "style": img.style
         }
         for img in images
     ]
@@ -224,10 +282,12 @@ async def get_my_images(current_user: User = Depends(get_current_user)):
 async def cleanup_expired_images():
     # Remove images older than 24 hours
     cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
-    result = await db.image_generations.delete_many({
-        "expires_at": {"$lt": cutoff_time.isoformat()}
-    })
-    return {"deleted_count": result.deleted_count}
+    
+    query = image_generations_table.delete().where(
+        image_generations_table.c.expires_at < cutoff_time
+    )
+    result = await database.execute(query)
+    return {"deleted_count": result}
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -235,7 +295,7 @@ app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=["*"],  # Pour l'hébergement gratuit
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -247,6 +307,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+# Health check
+@app.get("/")
+async def root():
+    return {"message": "AI Image Generator API is running!"}
