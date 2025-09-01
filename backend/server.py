@@ -187,26 +187,39 @@ async def shutdown():
 # Auth routes
 @api_router.post("/auth/register", response_model=Token)
 async def register(user: UserCreate):
-    # Check if user already exists
-    query = users_table.select().where(users_table.c.email == user.email)
-    existing_user = await database.fetch_one(query)
-    if existing_user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
+    if USE_POSTGRESQL:
+        # PostgreSQL version
+        query = users_table.select().where(users_table.c.email == user.email)
+        existing_user = await database.fetch_one(query)
+        if existing_user:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email already registered"
+            )
+        
+        hashed_password = get_password_hash(user.password)
+        new_user = User(email=user.email, hashed_password=hashed_password)
+        
+        query = users_table.insert().values(
+            id=new_user.id,
+            email=new_user.email,
+            hashed_password=new_user.hashed_password,
+            created_at=new_user.created_at
         )
-    
-    # Create new user
-    hashed_password = get_password_hash(user.password)
-    new_user = User(email=user.email, hashed_password=hashed_password)
-    
-    query = users_table.insert().values(
-        id=new_user.id,
-        email=new_user.email,
-        hashed_password=new_user.hashed_password,
-        created_at=new_user.created_at
-    )
-    await database.execute(query)
+        await database.execute(query)
+    else:
+        # MongoDB version
+        existing_user = await db.users.find_one({"email": user.email})
+        if existing_user:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email already registered"
+            )
+        
+        hashed_password = get_password_hash(user.password)
+        new_user = User(email=user.email, hashed_password=hashed_password)
+        user_dict = prepare_for_mongo(new_user.dict())
+        await db.users.insert_one(user_dict)
     
     # Create access token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -217,15 +230,23 @@ async def register(user: UserCreate):
 
 @api_router.post("/auth/login", response_model=Token)
 async def login(user: UserLogin):
-    query = users_table.select().where(users_table.c.email == user.email)
-    db_user = await database.fetch_one(query)
-    
-    if not db_user or not verify_password(user.password, db_user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    if USE_POSTGRESQL:
+        query = users_table.select().where(users_table.c.email == user.email)
+        db_user = await database.fetch_one(query)
+        if not db_user or not verify_password(user.password, db_user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    else:
+        db_user = await db.users.find_one({"email": user.email})
+        if not db_user or not verify_password(user.password, db_user["hashed_password"]):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
