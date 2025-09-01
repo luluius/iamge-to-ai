@@ -2,6 +2,7 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
@@ -13,45 +14,56 @@ import jwt
 from passlib.context import CryptContext
 import base64
 from emergentintegrations.llm.openai.image_generation import OpenAIImageGeneration
-import asyncpg
-from databases import Database
-import sqlalchemy as sa
-from sqlalchemy.ext.declarative import declarative_base
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# Database connection - PostgreSQL
-DATABASE_URL = os.environ.get('DATABASE_URL', 'postgresql://localhost/imagegendb')
-database = Database(DATABASE_URL)
-
-# SQLAlchemy setup
-Base = declarative_base()
-metadata = sa.MetaData()
-
-# Define tables
-users_table = sa.Table(
-    'users',
-    metadata,
-    sa.Column('id', sa.String, primary_key=True),
-    sa.Column('email', sa.String, unique=True, nullable=False),
-    sa.Column('hashed_password', sa.String, nullable=False),
-    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False)
-)
-
-image_generations_table = sa.Table(
-    'image_generations',
-    metadata,
-    sa.Column('id', sa.String, primary_key=True),
-    sa.Column('user_id', sa.String, nullable=False),
-    sa.Column('prompt', sa.Text, nullable=False),
-    sa.Column('image_base64', sa.Text, nullable=False),
-    sa.Column('model', sa.String, nullable=False),
-    sa.Column('size', sa.String, nullable=False),
-    sa.Column('style', sa.String, nullable=False),
-    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
-    sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False)
-)
+# Database connection - MongoDB pour développement local, PostgreSQL pour production
+DATABASE_URL = os.environ.get('DATABASE_URL')
+if DATABASE_URL and DATABASE_URL.startswith('postgresql'):
+    # Production avec PostgreSQL
+    import asyncpg
+    from databases import Database
+    import sqlalchemy as sa
+    from sqlalchemy.ext.declarative import declarative_base
+    
+    database = Database(DATABASE_URL)
+    
+    # SQLAlchemy setup
+    Base = declarative_base()
+    metadata = sa.MetaData()
+    
+    # Define tables
+    users_table = sa.Table(
+        'users',
+        metadata,
+        sa.Column('id', sa.String, primary_key=True),
+        sa.Column('email', sa.String, unique=True, nullable=False),
+        sa.Column('hashed_password', sa.String, nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False)
+    )
+    
+    image_generations_table = sa.Table(
+        'image_generations',
+        metadata,
+        sa.Column('id', sa.String, primary_key=True),
+        sa.Column('user_id', sa.String, nullable=False),
+        sa.Column('prompt', sa.Text, nullable=False),
+        sa.Column('image_base64', sa.Text, nullable=False),
+        sa.Column('model', sa.String, nullable=False),
+        sa.Column('size', sa.String, nullable=False),
+        sa.Column('style', sa.String, nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+        sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False)
+    )
+    
+    USE_POSTGRESQL = True
+else:
+    # Développement local avec MongoDB
+    mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
+    client = AsyncIOMotorClient(mongo_url)
+    db = client[os.environ.get('DB_NAME', 'imagegendb')]
+    USE_POSTGRESQL = False
 
 # JWT and password settings
 SECRET_KEY = os.environ.get('JWT_SECRET', 'your-secret-key-change-in-production')
