@@ -278,18 +278,22 @@ async def generate_image(request: ImageGenerationRequest, current_user: User = D
                 style=request.style
             )
             
-            query = image_generations_table.insert().values(
-                id=image_record.id,
-                user_id=image_record.user_id,
-                prompt=image_record.prompt,
-                image_base64=image_record.image_base64,
-                model=image_record.model,
-                size=image_record.size,
-                style=image_record.style,
-                created_at=image_record.created_at,
-                expires_at=image_record.expires_at
-            )
-            await database.execute(query)
+            if USE_POSTGRESQL:
+                query = image_generations_table.insert().values(
+                    id=image_record.id,
+                    user_id=image_record.user_id,
+                    prompt=image_record.prompt,
+                    image_base64=image_record.image_base64,
+                    model=image_record.model,
+                    size=image_record.size,
+                    style=image_record.style,
+                    created_at=image_record.created_at,
+                    expires_at=image_record.expires_at
+                )
+                await database.execute(query)
+            else:
+                image_dict = prepare_for_mongo(image_record.dict())
+                await db.image_generations.insert_one(image_dict)
             
             return {
                 "id": image_record.id,
@@ -308,36 +312,61 @@ async def get_my_images(current_user: User = Depends(get_current_user)):
     # Get images from last 24 hours
     cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
     
-    query = image_generations_table.select().where(
-        (image_generations_table.c.user_id == current_user.id) &
-        (image_generations_table.c.expires_at > cutoff_time)
-    ).order_by(image_generations_table.c.created_at.desc()).limit(50)
-    
-    images = await database.fetch_all(query)
-    
-    return [
-        {
-            "id": img.id,
-            "prompt": img.prompt,
-            "image_base64": img.image_base64,
-            "created_at": img.created_at,
-            "model": img.model,
-            "size": img.size,
-            "style": img.style
-        }
-        for img in images
-    ]
+    if USE_POSTGRESQL:
+        query = image_generations_table.select().where(
+            (image_generations_table.c.user_id == current_user.id) &
+            (image_generations_table.c.expires_at > cutoff_time)
+        ).order_by(image_generations_table.c.created_at.desc()).limit(50)
+        
+        images = await database.fetch_all(query)
+        
+        return [
+            {
+                "id": img.id,
+                "prompt": img.prompt,
+                "image_base64": img.image_base64,
+                "created_at": img.created_at,
+                "model": img.model,
+                "size": img.size,
+                "style": img.style
+            }
+            for img in images
+        ]
+    else:
+        images = await db.image_generations.find({
+            "user_id": current_user.id,
+            "expires_at": {"$gt": cutoff_time.isoformat()}
+        }).sort([("created_at", -1)]).to_list(50)
+        
+        return [
+            {
+                "id": img["id"],
+                "prompt": img["prompt"],
+                "image_base64": img["image_base64"],
+                "created_at": img["created_at"],
+                "model": img.get("model", "gpt-image-1"),
+                "size": img.get("size", "1024x1024"),
+                "style": img.get("style", "natural")
+            }
+            for img in images
+        ]
 
 @api_router.delete("/cleanup-expired")
 async def cleanup_expired_images():
     # Remove images older than 24 hours
     cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
     
-    query = image_generations_table.delete().where(
-        image_generations_table.c.expires_at < cutoff_time
-    )
-    result = await database.execute(query)
-    return {"deleted_count": result}
+    if USE_POSTGRESQL:
+        query = image_generations_table.delete().where(
+            image_generations_table.c.expires_at < cutoff_time
+        )
+        result = await database.execute(query)
+        return {"deleted_count": result}
+    else:
+        result = await db.image_generations.delete_many({
+            "expires_at": {"$lt": cutoff_time.isoformat()}
+        })
+        return {"deleted_count": result.deleted_count}
 
 # Include the router in the main app
 app.include_router(api_router)
