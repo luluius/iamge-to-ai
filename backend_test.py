@@ -9,7 +9,7 @@ class AIImageGeneratorAPITester:
         self.token = None
         self.tests_run = 0
         self.tests_passed = 0
-        self.test_email = "test@example.com"
+        self.test_email = "test+new@example.com"
         self.test_password = "test123"
 
     def run_test(self, name, method, endpoint, expected_status, data=None, headers=None):
