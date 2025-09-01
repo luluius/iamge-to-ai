@@ -149,23 +149,40 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     except jwt.PyJWTError:
         raise credentials_exception
     
-    query = users_table.select().where(users_table.c.email == email)
-    user = await database.fetch_one(query)
-    if user is None:
-        raise credentials_exception
-    return User(**dict(user))
+    if USE_POSTGRESQL:
+        query = users_table.select().where(users_table.c.email == email)
+        user = await database.fetch_one(query)
+        if user is None:
+            raise credentials_exception
+        return User(**dict(user))
+    else:
+        user = await db.users.find_one({"email": email})
+        if user is None:
+            raise credentials_exception
+        return User(**user)
+
+def prepare_for_mongo(data):
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, datetime):
+                data[key] = value.isoformat()
+    return data
 
 # Database startup
 @app.on_event("startup")
 async def startup():
-    await database.connect()
-    # Create tables if they don't exist
-    engine = sa.create_engine(DATABASE_URL)
-    metadata.create_all(engine)
+    if USE_POSTGRESQL:
+        await database.connect()
+        # Create tables if they don't exist
+        engine = sa.create_engine(DATABASE_URL)
+        metadata.create_all(engine)
 
 @app.on_event("shutdown")
 async def shutdown():
-    await database.disconnect()
+    if USE_POSTGRESQL:
+        await database.disconnect()
+    else:
+        client.close()
 
 # Auth routes
 @api_router.post("/auth/register", response_model=Token)
